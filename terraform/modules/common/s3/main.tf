@@ -2,7 +2,7 @@ data "aws_caller_identity" "current" {}
 data "aws_region" "current" {}
 
 resource "aws_s3_bucket" "loki_logs" {
-  bucket = "${var.project_name}-${data.aws_caller_identity.current.account_id}-loki"
+  bucket = "kfrost533-${var.project_name}-${data.aws_caller_identity.current.account_id}-loki"
 }
 
 resource "aws_s3_bucket_public_access_block" "loki_logs" {
