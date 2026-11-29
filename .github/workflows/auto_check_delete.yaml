@@ -16,7 +16,7 @@ concurrency:
 env:
   AWS_REGION: ap-southeast-2
   TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
-  TF_STATE_PREFIX: eks-webhost/youtube/
+  TF_STATE_PREFIX: eks-webhost/youtube
   TF_OPERATION_ROLE_ARN: ${{ secrets.TF_OPERATION_ROLE_ARN }}
 
 jobs:

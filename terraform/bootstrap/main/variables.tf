@@ -65,7 +65,7 @@ variable "buildspec_path" {
 variable "enable_github_webhook" {
   description = "Enable GitHub push-triggered CodeBuild after authorizing the connection."
   type        = bool
-  default     = true
+  default     = false
 }
 
 variable "enable_weekly_report" {

@@ -89,6 +89,12 @@ Copy-Item terraform\stacks\eks\terraform.tfvars.example terraform\stacks\eks\ter
 `terraform\stacks\eks\terraform.tfvars` の `YOUR_PUBLIC_IP/32` を、作業者のパブリック
 IPv4 CIDR に置き換えてください。
 
+CodeStar Connections の `infra-eks-webhost-github` は Terraform の管理対象外です。
+AWS Console の Developer Tools > Settings > Connections で一度作成・承認して
+`Available` にしてください。`main` の `enable_github_webhook` は初期値 `false` です。
+接続承認後に `true` へ変更し、`main` を再度 apply します。以後 `terraform destroy`
+してもこの接続は削除されません。
+
 | リソース | `main` スタック | `eks` スタック |
 |---|:---:|:---:|
 | ECR、GitHub 接続、共有 IAM、CodeBuild ポリシー、ロググループ | 作成 | — |
@@ -459,19 +465,22 @@ State は Git にコミットせず、バージョニングと SSE-S3 暗号化�
 `tf-kfrost533` の次のオブジェクトで管理します。
 
 ```text
-infra-eks-webhost/terraform/bootstrap/main/terraform.tfstate
-infra-eks-webhost/terraform/bootstrap/eks/terraform.tfstate
+eks-webhost/youtube/main/terraform.tfstate
+eks-webhost/youtube/eks/terraform.tfstate
 ```
 
-GitHub Actions の失敗を Gmail で通知するため、リポジトリに以下の Actions Secrets を設定します。
-Gmail の通常パスワードではなく、2段階認証後に発行したアプリパスワードを使用してください。
+ローカルで `terraform apply`、`terraform destroy`、State の移動などを実行した後、
+次のスクリプトで両方の State を S3 へ同期します。`eks-webhost/youtube` prefix が
+存在しなくても、先頭キーのアップロード時に S3 上へ自動的に作成されます。
 
-| Secret | 値 |
-|---|---|
-| `AWS_DESTROY_ROLE_ARN` | GitHub OIDC で引き受ける、Terraform 管理リソースの削除権限と State バケットの読み書き権限を持つ IAM ロール ARN |
-| `GMAIL_SMTP_USER` | Gmail の送信元メールアドレス |
-| `GMAIL_APP_PASSWORD` | Gmail アプリパスワード |
-| `GMAIL_TO` | 通知先。複数の場合はカンマ区切り |
+```powershell
+.\tools\sync-terraform-state.ps1
+```
+
+1つのスタックだけ同期する場合は `-Stack main` または `-Stack eks` を指定できます。
+バケットや prefix を変更する場合は `-StateBucket` と `-StatePrefix` を指定します。
+State がない、JSON 形式でない、または S3 へのアップロード後の確認に失敗した場合は
+スクリプトを失敗させます。
 
 このロールは Terraform から管理せず、AWS コンソールで作成する専用の bootstrap
 ロールとします。Terraform が自身の実行ロールを削除できる構成は避け、`main` State に
@@ -486,7 +495,7 @@ Terraform State 用には少なくとも以下を許可します。
 
 ```text
 s3:ListBucket                         arn:aws:s3:::tf-kfrost533
-s3:GetObject, s3:PutObject            arn:aws:s3:::tf-kfrost533/infra-eks-webhost/terraform/bootstrap/*
+s3:GetObject, s3:PutObject            arn:aws:s3:::tf-kfrost533/eks-webhost/youtube/*
 ```
 
 `apply` と `destroy` をすべて許可するための単純かつ確実な初期構成は、専用ロールへ
