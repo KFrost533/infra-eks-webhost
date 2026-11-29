@@ -1,0 +1,161 @@
+name: Check and destroy AWS infrastructure
+
+on:
+  schedule:
+    - cron: "0 18 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: terraform-aws-destroy
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-southeast-2
+  TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+  TF_STATE_PREFIX: eks-webhost/youtube/
+  TF_OPERATION_ROLE_ARN: ${{ secrets.TF_OPERATION_ROLE_ARN }}
+
+jobs:
+  destroy:
+    if: github.repository == 'KFrost533/infra-eks-webhost' && (github.ref == 'refs/heads/main' || github.event_name == 'schedule')
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.16.6
+          terraform_wrapper: false
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.TF_OPERATION_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Download Terraform state
+        id: download
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          summary_file="$RUNNER_TEMP/aws-destroy-summary.txt"
+          printf '%s\n' 'AWS infrastructure check' > "$summary_file"
+
+          aws s3 cp \
+            "s3://${TF_STATE_BUCKET}/${TF_STATE_PREFIX}/main/terraform.tfstate" \
+            terraform/bootstrap/main/terraform.tfstate \
+            --only-show-errors
+          aws s3 cp \
+            "s3://${TF_STATE_BUCKET}/${TF_STATE_PREFIX}/eks/terraform.tfstate" \
+            terraform/bootstrap/eks/terraform.tfstate \
+            --only-show-errors
+
+          printf '%s\n' '- State downloaded for both main and EKS roots.' >> "$summary_file"
+
+      - name: Check and destroy EKS, then main
+        id: destroy
+        if: steps.download.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          summary_file="$RUNNER_TEMP/aws-destroy-summary.txt"
+          overall=0
+          eks_status="failed"
+          main_status="skipped"
+
+          destroy_stack() {
+            local stack="$1"
+            local state_key="$2"
+            local status_variable="$3"
+            local root="terraform/bootstrap/$stack"
+            local plan_file="$RUNNER_TEMP/${stack}-destroy.tfplan"
+
+            terraform -chdir="$root" init -input=false -no-color
+
+            set +e
+            terraform -chdir="$root" plan \
+              -destroy \
+              -detailed-exitcode \
+              -input=false \
+              -lock-timeout=5m \
+              -no-color \
+              -out="$plan_file"
+            local plan_exit=$?
+            set -e
+
+            case "$plan_exit" in
+              0)
+                printf -- '- %s: No deployed resources found.\n' "$stack" >> "$summary_file"
+                printf -v "$status_variable" '%s' "not_deployed"
+                ;;
+              2)
+                terraform -chdir="$root" apply \
+                  -input=false \
+                  -lock-timeout=5m \
+                  -no-color \
+                  "$plan_file"
+                aws s3 cp \
+                  "$root/terraform.tfstate" \
+                  "s3://${TF_STATE_BUCKET}/${state_key}" \
+                  --sse AES256 \
+                  --only-show-errors
+                printf -- '- %s: Terraform destroy completed and state uploaded.\n' "$stack" >> "$summary_file"
+                printf -v "$status_variable" '%s' "destroyed"
+                ;;
+              *)
+                printf -- '- %s: Terraform destroy plan failed.\n' "$stack" >> "$summary_file"
+                printf -v "$status_variable" '%s' "failed"
+                return 1
+                ;;
+            esac
+          }
+
+          if destroy_stack eks "${TF_STATE_PREFIX}/eks/terraform.tfstate" eks_status; then
+            :
+          else
+            overall=1
+          fi
+
+          if [[ "$overall" -eq 0 ]]; then
+            if destroy_stack main "${TF_STATE_PREFIX}/main/terraform.tfstate" main_status; then
+              :
+            else
+              overall=1
+            fi
+          else
+            printf '%s\n' '- main: Skipped because the EKS destroy failed.' >> "$summary_file"
+          fi
+
+          {
+            echo "eks_status=$eks_status"
+            echo "main_status=$main_status"
+            echo "result=success"
+          } >> "$GITHUB_OUTPUT"
+
+          exit "$overall"
+
+      - name: Record unavailable state
+        if: steps.download.outcome == 'failure'
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s\n' \
+            '- Terraform state could not be downloaded from S3.' \
+            '- Destroy was not attempted; inspect the bucket keys and AWS role permissions.' \
+            >> "$RUNNER_TEMP/aws-destroy-summary.txt"
+
+      - name: Mark workflow failed
+        if: always() && (steps.download.outcome != 'success' || steps.destroy.outcome != 'success')
+        shell: bash
+        run: exit 1

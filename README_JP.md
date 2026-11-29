@@ -448,6 +448,60 @@ CSV 全体が上限を超える場合は、部分的なレポートを送信せ�
 必要に応じて、別途 Job 失敗アラートと SES の配信・バウンス監視を設定します。
 SES が受け付けたことは配信完了を保証せず、Job の手動再実行で重複メールが送信される可能性があります。
 
+## AWS の自動確認・削除
+
+`.github/workflows/auto_check_delete.yaml` は毎日 03:00 JST に `eks` から `main`
+の順で Terraform destroy plan を確認します。plan に削除対象があれば destroy を実行し、
+更新後の State を S3 へ保存します。削除対象がなければ AWS リソースを変更しません。
+`eks` の確認または削除に失敗した場合、依存関係を守るため `main` の destroy は実行されません。
+
+State は Git にコミットせず、バージョニングと SSE-S3 暗号化を有効にした
+`tf-kfrost533` の次のオブジェクトで管理します。
+
+```text
+infra-eks-webhost/terraform/bootstrap/main/terraform.tfstate
+infra-eks-webhost/terraform/bootstrap/eks/terraform.tfstate
+```
+
+GitHub Actions の失敗を Gmail で通知するため、リポジトリに以下の Actions Secrets を設定します。
+Gmail の通常パスワードではなく、2段階認証後に発行したアプリパスワードを使用してください。
+
+| Secret | 値 |
+|---|---|
+| `AWS_DESTROY_ROLE_ARN` | GitHub OIDC で引き受ける、Terraform 管理リソースの削除権限と State バケットの読み書き権限を持つ IAM ロール ARN |
+| `GMAIL_SMTP_USER` | Gmail の送信元メールアドレス |
+| `GMAIL_APP_PASSWORD` | Gmail アプリパスワード |
+| `GMAIL_TO` | 通知先。複数の場合はカンマ区切り |
+
+このロールは Terraform から管理せず、AWS コンソールで作成する専用の bootstrap
+ロールとします。Terraform が自身の実行ロールを削除できる構成は避け、`main` State に
+このロールを import しないでください。信頼ポリシーは GitHub OIDC プロバイダーに限定し、
+このリポジトリの `main` ブランチだけが引き受けられるようにします。
+
+このワークフローは将来の `apply` と `destroy` の両方を `main` と `eks` で実行するため、
+ポリシーには両スタックが管理する EKS、EC2/VPC、ELB、IAM、ECR、CodeBuild、CodeConnections、
+S3、CloudWatch Logs、SNS、Lambda、EventBridge、Scheduler、SSM への権限と、各 API の
+read/list 権限が必要です。既存の portfolio 用ポリシーや `portfolio/` State パスは流用しません。
+Terraform State 用には少なくとも以下を許可します。
+
+```text
+s3:ListBucket                         arn:aws:s3:::tf-kfrost533
+s3:GetObject, s3:PutObject            arn:aws:s3:::tf-kfrost533/infra-eks-webhost/terraform/bootstrap/*
+```
+
+`apply` と `destroy` をすべて許可するための単純かつ確実な初期構成は、専用ロールへ
+AWS 管理ポリシー `AdministratorAccess` を付ける方法です。ただし強い権限なので、
+`main` ブランチ保護、ワークフロー変更のレビュー、OIDC 信頼ポリシーの厳格化を必須とします。
+運用上可能なら、上記サービスとこのアカウントのプロジェクト ARN に限定したカスタム
+ポリシーへ段階的に絞り込みます。
+
+ワークフローは State の同時更新を避けるため
+同一 concurrency group で直列化されますが、ローカルや別の CI からの同時 Terraform 実行は
+禁止してください。S3 から State を取得できない場合、誤って未デプロイと判定せず、destroy
+を実行せずに失敗通知を送信します。
+
+初回登録後、`main` から手動実行して通知と IAM 権限を確認できます。
+
 ## CI の準備
 
 `/eks/video-platform-app` で指定されたリポジトリへの `main` push は、デフォルトで CodeBuild を
